@@ -1,0 +1,11 @@
+# Only what the Dockerfile copies goes into the build context.
+*
+!src/kvm
+!src/flusher
+!src/tune
+!src/sclat
+!guest/out/guest.qcow2
+!guest/out/ae_key
+!docker/run.sh
+!host-kernel/CHECKSUMS
+!host-kernel/linux-headers-*.deb

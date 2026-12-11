@@ -1,0 +1,23 @@
+# built locally, published as release assets
+guest/out/
+host-kernel/*.deb
+# results of a run
+results/
+# kernel module and program build output
+*.o
+*.ko
+!prebuilt/guest/*.ko
+*.mod
+*.mod.c
+.*.cmd
+*.cmd
+.*.d
+Module.symvers
+modules.order
+kvm_intel.symvers
+src/tune/workload_generator
+# the evaluation image, fetched by host-setup.sh
+vmlog-ae.tar.gz
+vmlog-ae.tar.gz.sha256
+vmlog-ae.tar.gz.part
+vmlog-ae.tar.gz.sha256.part

@@ -1,0 +1,143 @@
+#!/bin/bash
+# vmlog_flusher — load the host disk flusher.
+#
+# Two threads and one log file, driven by occupancy:
+#   - no sync interval argument: there is no sync thread. The write thread
+#     fsyncs its own single file once per non-empty drain pass.
+#   - write_wake_us is LAST and optional: it is not a throughput knob and no
+#     measurement tunes it. Occupancy (threshold_pct) triggers the drain; this
+#     only bounds how long a record may sit in RAM when the guest is too quiet
+#     to reach the threshold. Set it from the freshness you want.
+#   - staging_mb must be stated because kvm-intel owns the staging ring and
+#     exports no capacity accessor. It MUST match kvm-intel staging_mb, the
+#     same contract ingress_ring_size_kb already carries.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ALLOWED="4 8 16 32 64 128 256 512 1024"
+MIN_POLL_US=10
+
+usage() {
+	cat <<'EOF'
+Usage:
+  ./load_flusher <ingress_ring_size_kb> [c_poll_us] [staging_mb] [threshold_pct] [log_dir_path] [write_wake_us]
+
+Arguments:
+  ingress_ring_size_kb   Ingress ring size in KB (required). Power-of-2:
+                         4 8 16 32 64 128 256 512 1024.
+                         Must match kvm-intel ingress_ring_size_kb.
+
+  c_poll_us              Copy thread poll interval in us. Default 100.
+                         Irreducible: the guest writes the ingress ring with no
+                         way to notify the host (no VM exit), so copy must look.
+
+  staging_mb             Staging ring size in MB.  MUST match kvm-intel
+                         staging_mb, and defaults to whatever kvm-intel
+                         reports, so it is right without being restated.
+
+  threshold_pct          Occupancy percent at which copy kicks the write
+                         thread. Default 80 (clamped 1..99). THIS is the
+                         throughput knob. The remainder is stall headroom;
+                         see the module PARM_DESC for the math.
+
+  log_dir_path           Log output directory. Default /var/log/vmfunc
+
+  write_wake_us          How often the write thread wakes on its own, in us.
+                         Default 1000000 (1s). Optional and last on purpose:
+                         nothing measures it, it does not affect throughput.
+                         Runtime-writable too:
+                           echo <us> | sudo tee \
+                             /sys/module/vmlog_flusher/parameters/write_wake_us
+
+Log file (per run index N):
+  {log_dir}/vm{slot}_s{N}.log     one file per VM slot and run
+
+Threads (2, not 3):
+  copy   SCHED_FIFO priority 50 (MAX_RT_PRIO/2)
+  write  SCHED_FIFO priority 1  (sched_set_fifo_low)
+
+Runtime tuning (no reload).  Each of these takes effect on the running module;
+threshold_pct recomputes its slot count on write.
+  echo <us>  | sudo tee /sys/module/vmlog_flusher/parameters/copy_poll_us
+  echo <us>  | sudo tee /sys/module/vmlog_flusher/parameters/write_wake_us
+  echo <pct> | sudo tee /sys/module/vmlog_flusher/parameters/threshold_pct
+
+Unload:
+  ./unload_flusher
+EOF
+}
+
+clamp_poll_us() {
+	local name="$1" val="$2"
+	if [[ "$val" -eq 0 ]]; then
+		echo "Warning: ${name}=0 clamped to ${MIN_POLL_US}" >&2
+		echo "$MIN_POLL_US"
+	else
+		echo "$val"
+	fi
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+	usage; exit 0
+fi
+if [[ $# -lt 1 || ! "${1:-}" =~ ^[0-9]+$ ]]; then
+	usage >&2; exit 1
+fi
+
+KB="$1"; shift
+ok=0
+for x in $ALLOWED; do [[ "$x" == "$KB" ]] && ok=1 && break; done
+if [[ "$ok" -ne 1 ]]; then
+	echo "Invalid ingress_ring_size_kb=$KB (allowed: $ALLOWED)" >&2
+	usage >&2; exit 1
+fi
+
+C_POLL="${1:-100}"
+# kvm-intel owns the staging ring, so its parameter is the authority.  Reading
+# it here means the default cannot disagree with the module it has to match.
+STAGING_MB="${2:-$(cat /sys/module/kvm_intel/parameters/staging_mb 2>/dev/null || echo 32)}"
+THRES_PCT="${3:-80}"
+LOG_DIR="${4:-/var/log/vmfunc}"
+WRITE_WAKE_US="${5:-1000000}"
+
+C_POLL=$(clamp_poll_us copy_poll_us "$C_POLL")
+WRITE_WAKE_US=$(clamp_poll_us write_wake_us "$WRITE_WAKE_US")
+
+KO="$SCRIPT_DIR/vmlog_flusher.ko"
+if [[ ! -f "$KO" ]]; then
+	echo "Missing $KO (run make in $SCRIPT_DIR first)" >&2
+	exit 1
+fi
+
+SUDO=""
+if [[ "$(id -u)" -ne 0 ]]; then SUDO="sudo"; fi
+
+# Cross-check against kvm-intel so a mismatched staging_mb is caught here rather
+# than showing up as a threshold that never fires.
+KVM_STG=$(cat /sys/module/kvm_intel/parameters/staging_mb 2>/dev/null || echo "")
+if [[ -n "$KVM_STG" && "$KVM_STG" != "$STAGING_MB" ]]; then
+	echo "ERROR: staging_mb=$STAGING_MB but kvm-intel reports $KVM_STG." >&2
+	echo "       They must match or the threshold is computed against the" >&2
+	echo "       wrong capacity. Pass the right value or retune kvm-intel." >&2
+	exit 1
+fi
+
+$SUDO mkdir -p "$LOG_DIR"
+$SUDO rmmod vmlog_flusher 2>/dev/null || true
+
+echo "insmod $KO ingress_ring_size_kb=$KB copy_poll_us=$C_POLL staging_mb=$STAGING_MB threshold_pct=$THRES_PCT log_dir=$LOG_DIR write_wake_us=$WRITE_WAKE_US"
+$SUDO insmod "$KO" \
+	ingress_ring_size_kb="$KB" \
+	copy_poll_us="$C_POLL" \
+	staging_mb="$STAGING_MB" \
+	threshold_pct="$THRES_PCT" \
+	log_dir="$LOG_DIR" \
+	write_wake_us="$WRITE_WAKE_US"
+
+echo "Loaded vmlog_flusher (2 threads, single log file, occupancy-driven):"
+echo "  ingress_ring_size_kb=${KB}  staging_mb=${STAGING_MB}"
+echo "  copy_poll_us=${C_POLL}  threshold_pct=${THRES_PCT}  write_wake_us=${WRITE_WAKE_US}"
+echo "  log_dir=${LOG_DIR}  logs: ${LOG_DIR}/vm{slot}_s*.log"
+# the module logs the derived slot count at load; surface it so a mismatched
+# staging_mb is visible immediately rather than as a threshold that never fires
+dmesg | grep -o 'threshold=[0-9]*%([0-9]* slots)' | tail -1 | sed 's/^/  derived /' || true
