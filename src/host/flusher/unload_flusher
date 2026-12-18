@@ -1,0 +1,10 @@
+#!/bin/bash
+# Unload vmlog_flusher.ko.
+set -euo pipefail
+SUDO=""
+if [[ "$(id -u)" -ne 0 ]]; then SUDO="sudo"; fi
+if $SUDO rmmod vmlog_flusher 2>/dev/null; then
+	echo "rmmod vmlog_flusher"
+else
+	echo "vmlog_flusher was not loaded"
+fi

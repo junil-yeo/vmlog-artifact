@@ -1,0 +1,19 @@
+# host-side build output of load-guest.sh, one directory per host kernel
+build/
+# the guest disk and its key, from the `guest` release
+guest-disk/
+# kernel module and program build output
+*.o
+*.ko
+!prebuilt/guest/**/*.ko
+!prebuilt/guest/**/*.o
+*.mod
+*.mod.c
+.*.cmd
+*.cmd
+.*.d
+Module.symvers
+modules.order
+kvm_intel.symvers
+src/kvm/kvmsrc/kvm-asm-offsets.[hs]
+src/host/parser/vmlog_parser
